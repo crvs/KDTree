@@ -17,6 +17,10 @@
 #include <memory>
 #include <vector>
 
+#if defined(__AVX2__) || defined(__SSE2__)
+#include <immintrin.h>
+#endif
+
 #include "KDTree.hpp"
 
 KDNode::KDNode() = default;
@@ -52,9 +56,80 @@ KDNodePtr NewKDNodePtr() {
 
 inline double dist2(point_t const& a, point_t const& b) {
     assert(a.size() == b.size());
-    double distc = 0;
-    for (size_t i = 0; i < a.size(); i++) {
-        double di = a.at(i) - b.at(i);
+    size_t const n = a.size();
+    double const* const pa = a.data();
+    double const* const pb = b.data();
+    size_t i = 0;
+    double distc = 0.0;
+#if defined(__AVX2__)
+    if (n >= 8) {
+        __m256d acc0 = _mm256_setzero_pd();
+        __m256d acc1 = _mm256_setzero_pd();
+        for (; i + 8 <= n; i += 8) {
+            __m256d const d0 =
+                _mm256_sub_pd(_mm256_loadu_pd(pa + i), _mm256_loadu_pd(pb + i));
+            __m256d const d1 = _mm256_sub_pd(_mm256_loadu_pd(pa + i + 4),
+                                             _mm256_loadu_pd(pb + i + 4));
+            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(d0, d0));
+            acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(d1, d1));
+        }
+        if (i + 4 <= n) {
+            __m256d const d0 =
+                _mm256_sub_pd(_mm256_loadu_pd(pa + i), _mm256_loadu_pd(pb + i));
+            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(d0, d0));
+            i += 4;
+        }
+        __m256d const sum4 = _mm256_add_pd(acc0, acc1);
+        __m128d const lo = _mm256_castpd256_pd128(sum4);
+        __m128d const hi = _mm256_extractf128_pd(sum4, 1);
+        __m128d const sum2 = _mm_add_pd(lo, hi);
+        distc = _mm_cvtsd_f64(_mm_add_sd(sum2, _mm_unpackhi_pd(sum2, sum2)));
+    } else if (n >= 4) {
+        __m256d const d0 =
+            _mm256_sub_pd(_mm256_loadu_pd(pa), _mm256_loadu_pd(pb));
+        __m256d const sq = _mm256_mul_pd(d0, d0);
+        __m128d const lo = _mm256_castpd256_pd128(sq);
+        __m128d const hi = _mm256_extractf128_pd(sq, 1);
+        __m128d const sum2 = _mm_add_pd(lo, hi);
+        distc = _mm_cvtsd_f64(_mm_add_sd(sum2, _mm_unpackhi_pd(sum2, sum2)));
+        i = 4;
+    }
+#elif defined(__SSE2__)
+    if (n >= 4) {
+        __m128d acc0 = _mm_setzero_pd();
+        __m128d acc1 = _mm_setzero_pd();
+        for (; i + 4 <= n; i += 4) {
+            __m128d const d0 =
+                _mm_sub_pd(_mm_loadu_pd(pa + i), _mm_loadu_pd(pb + i));
+            __m128d const d1 =
+                _mm_sub_pd(_mm_loadu_pd(pa + i + 2), _mm_loadu_pd(pb + i + 2));
+            acc0 = _mm_add_pd(acc0, _mm_mul_pd(d0, d0));
+            acc1 = _mm_add_pd(acc1, _mm_mul_pd(d1, d1));
+        }
+        __m128d const sum2 = _mm_add_pd(acc0, acc1);
+        distc = _mm_cvtsd_f64(_mm_add_sd(sum2, _mm_unpackhi_pd(sum2, sum2)));
+    }
+#else
+    if (n >= 4) {
+        double s0 = 0.0;
+        double s1 = 0.0;
+        double s2 = 0.0;
+        double s3 = 0.0;
+        for (; i + 4 <= n; i += 4) {
+            double const d0 = pa[i] - pb[i];
+            double const d1 = pa[i + 1] - pb[i + 1];
+            double const d2 = pa[i + 2] - pb[i + 2];
+            double const d3 = pa[i + 3] - pb[i + 3];
+            s0 += d0 * d0;
+            s1 += d1 * d1;
+            s2 += d2 * d2;
+            s3 += d3 * d3;
+        }
+        distc = (s0 + s1) + (s2 + s3);
+    }
+#endif
+    for (; i < n; i++) {
+        double const di = pa[i] - pb[i];
         distc += di * di;
     }
     return distc;
@@ -67,7 +142,7 @@ inline double dist2(KDNodePtr const& a, KDNodePtr const& b) {
 comparer::comparer(size_t idx_) : idx{idx_} {}
 
 inline bool comparer::compare_idx(pointIndex const& a, pointIndex const& b) {
-    return (a.first.at(idx) < b.first.at(idx));
+    return (a.first[idx] < b.first[idx]);
 }
 
 inline void sort_on_idx(pointIndexArr::iterator const& begin,
@@ -83,8 +158,8 @@ inline void sort_on_idx(pointIndexArr::iterator const& begin,
 }
 
 namespace detail {
-inline bool compare_node_distance(std::pair<KDNodePtr, double> a,
-                                  std::pair<KDNodePtr, double> b) {
+inline bool compare_node_distance(std::pair<KDNodePtr, double> const& a,
+                                  std::pair<KDNodePtr, double> const& b) {
     return a.second < b.second;
 }
 } // namespace detail
@@ -106,7 +181,7 @@ KDNodePtr KDTree::make_tree(pointIndexArr::iterator const& begin,
     auto const num_points = std::distance(begin, end);
     auto const middle{std::next(begin, num_points / 2)};
 
-    size_t const next_level{(level + 1) % dim};
+    size_t const next_level{(level + 1 == dim) ? 0 : (level + 1)};
     KDNodePtr const left{make_tree(begin, middle, next_level)};
     KDNodePtr const right{make_tree(std::next(middle), end, next_level)};
     return std::make_shared<KDNode>(*middle, left, right);
@@ -151,19 +226,20 @@ void KDTree::knearest_(
         return;
     }
 
-    point_t branch_pt{*branch};
-    size_t dim = branch_pt.size();
+    point_t const& branch_pt = branch->x;
+    size_t const dim = branch_pt.size();
     assert(dim != 0);
     assert(dim == pt.size());
+    assert(level < dim);
 
-    double const dx = branch_pt.at(level) - pt.at(level);
+    double const dx = branch_pt[level] - pt[level];
     double const dx2 = dx * dx;
 
     // select which branch makes sense to check
     KDNodePtr const close_branch = (dx > 0) ? branch->left : branch->right;
     KDNodePtr const far_branch = (dx > 0) ? branch->right : branch->left;
 
-    size_t const next_level = (level + 1) % dim;
+    size_t const next_level = (level + 1 == dim) ? 0 : (level + 1);
     node_query_(close_branch, pt, next_level, num_nearest, k_nearest_buffer);
 
     // only check the other branch if it makes sense to do so
@@ -177,7 +253,7 @@ void KDTree::knearest_(
 KDNodePtr KDTree::nearest_(point_t const& pt) {
     size_t level = 0;
     std::list<std::pair<KDNodePtr, double>> k_buffer{};
-    k_buffer.emplace_back(root_, dist2(static_cast<point_t>(*root_), pt));
+    k_buffer.emplace_back(root_, dist2(root_->x, pt));
     knearest_(root_,   // beginning of tree
               pt,      // point we are querying
               level,   // start from level 0
@@ -207,7 +283,7 @@ pointIndexArr KDTree::nearest_pointIndices(point_t const& pt,
                                            size_t const& num_nearest) {
     size_t level = 0;
     std::list<std::pair<KDNodePtr, double>> k_buffer{};
-    k_buffer.emplace_back(root_, dist2(static_cast<point_t>(*root_), pt));
+    k_buffer.emplace_back(root_, dist2(root_->x, pt));
     knearest_(root_,       // beginning of tree
               pt,          // point we are querying
               level,       // start from level 0
@@ -247,10 +323,13 @@ void KDTree::neighborhood_(KDNodePtr const& branch, point_t const& pt,
         return;
     }
 
+    point_t const& branch_pt = branch->x;
     size_t const dim = pt.size();
+    assert(dim == branch_pt.size());
+    assert(level < dim);
 
-    double const d = dist2(static_cast<point_t>(*branch), pt);
-    double const dx = static_cast<point_t>(*branch).at(level) - pt.at(level);
+    double const d = dist2(branch_pt, pt);
+    double const dx = branch_pt[level] - pt[level];
     double const dx2 = dx * dx;
 
     if (d <= rad2) {
@@ -260,7 +339,7 @@ void KDTree::neighborhood_(KDNodePtr const& branch, point_t const& pt,
     KDNodePtr const close_branch = (dx > 0) ? branch->left : branch->right;
     KDNodePtr const far_branch = (dx > 0) ? branch->right : branch->left;
 
-    size_t const next_level{(level + 1) % dim};
+    size_t const next_level{(level + 1 == dim) ? 0 : (level + 1)};
     neighborhood_(close_branch, pt, rad2, next_level, nbh);
     if (dx2 < rad2) {
         neighborhood_(far_branch, pt, rad2, next_level, nbh);
