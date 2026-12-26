@@ -15,6 +15,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 #if defined(__AVX2__) || defined(__SSE2__)
@@ -57,6 +58,9 @@ KDNodePtr NewKDNodePtr() {
 inline double dist2(point_t const& a, point_t const& b) {
     assert(a.size() == b.size());
     size_t const n = a.size();
+    if (b.size() < n) {
+        throw std::out_of_range("dist2: point dimensions do not match");
+    }
     double const* const pa = a.data();
     double const* const pb = b.data();
     size_t i = 0;
@@ -142,7 +146,7 @@ inline double dist2(KDNodePtr const& a, KDNodePtr const& b) {
 comparer::comparer(size_t idx_) : idx{idx_} {}
 
 inline bool comparer::compare_idx(pointIndex const& a, pointIndex const& b) {
-    return (a.first[idx] < b.first[idx]);
+    return (a.first.at(idx) < b.first.at(idx));
 }
 
 inline void sort_on_idx(pointIndexArr::iterator const& begin,
@@ -181,7 +185,7 @@ KDNodePtr KDTree::make_tree(pointIndexArr::iterator const& begin,
     auto const num_points = std::distance(begin, end);
     auto const middle{std::next(begin, num_points / 2)};
 
-    size_t const next_level{(level + 1 == dim) ? 0 : (level + 1)};
+    size_t const next_level{(level + 1) % dim};
     KDNodePtr const left{make_tree(begin, middle, next_level)};
     KDNodePtr const right{make_tree(std::next(middle), end, next_level)};
     return std::make_shared<KDNode>(*middle, left, right);
@@ -230,9 +234,8 @@ void KDTree::knearest_(
     size_t const dim = branch_pt.size();
     assert(dim != 0);
     assert(dim == pt.size());
-    assert(level < dim);
 
-    double const dx = branch_pt[level] - pt[level];
+    double const dx = branch_pt.at(level) - pt.at(level);
     double const dx2 = dx * dx;
 
     // select which branch makes sense to check
@@ -325,11 +328,9 @@ void KDTree::neighborhood_(KDNodePtr const& branch, point_t const& pt,
 
     point_t const& branch_pt = branch->x;
     size_t const dim = pt.size();
-    assert(dim == branch_pt.size());
-    assert(level < dim);
 
     double const d = dist2(branch_pt, pt);
-    double const dx = branch_pt[level] - pt[level];
+    double const dx = branch_pt.at(level) - pt.at(level);
     double const dx2 = dx * dx;
 
     if (d <= rad2) {
